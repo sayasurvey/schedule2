@@ -21,14 +21,6 @@ class Project {
   const Project({required this.id, required this.name});
 }
 
-// 案件リスト（今回は固定で定義）
-const List<Project> kProjects = [
-  Project(id: 'p1', name: '案件A'),
-  Project(id: 'p2', name: '案件B'),
-  Project(id: 'p3', name: '案件C'),
-  Project(id: 'p4', name: 'Other'),
-];
-
 class ScheduleItem {
   final String id;
   final String content;
@@ -82,6 +74,49 @@ class ScheduleData {
     return _data[dateKey]?[projectId] ?? [];
   }
 
+  int getItemsCountForDay(DateTime date) {
+    final dateKey = DateFormat('yyyy-MM-dd').format(date);
+    if (!_data.containsKey(dateKey)) return 0;
+    
+    int count = 0;
+    _data[dateKey]!.forEach((_, items) {
+       count += items.length;
+    });
+    return count;
+  }
+  
+  // 指定日の全予定を取得（プロジェクトID込み）
+  Map<String, List<ScheduleItem>> getAllItemsForDay(DateTime date) {
+    final dateKey = DateFormat('yyyy-MM-dd').format(date);
+    return _data[dateKey] ?? {};
+  }
+
+
+  // 指定日以降で指定件数以上の予定がある日を取得
+  List<DateTime> getBusyDates(DateTime from, int threshold) {
+    final List<DateTime> busyDates = [];
+    final fromDateStr = DateFormat('yyyy-MM-dd').format(from);
+    
+    _data.forEach((dateKey, projectMap) {
+      if (dateKey.compareTo(fromDateStr) >= 0) {
+        int count = 0;
+        projectMap.forEach((_, items) {
+          count += items.length;
+        });
+        if (count >= threshold) {
+           try {
+             busyDates.add(DateFormat('yyyy-MM-dd').parse(dateKey));
+           } catch (e) {
+             debugPrint('Error parsing date: $dateKey');
+           }
+        }
+      }
+    });
+    
+    busyDates.sort((a, b) => a.compareTo(b));
+    return busyDates;
+  }
+
   bool additem(DateTime date, String projectId, String content) {
     final dateKey = DateFormat('yyyy-MM-dd').format(date);
     if (!_data.containsKey(dateKey)) {
@@ -129,39 +164,44 @@ class ScheduleApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.blueGrey),
         useMaterial3: true,
       ),
-      home: const ScheduleTablePage(),
+      home: const MainScreen(),
       debugShowCheckedModeBanner: false,
     );
   }
 }
 
-// ----------------------------------------------------------------------
-// Pages
-// ----------------------------------------------------------------------
-
-class ScheduleTablePage extends StatefulWidget {
-  const ScheduleTablePage({super.key});
+class MainScreen extends StatefulWidget {
+  const MainScreen({super.key});
 
   @override
-  State<ScheduleTablePage> createState() => _ScheduleTablePageState();
+  State<MainScreen> createState() => _MainScreenState();
 }
 
-class _ScheduleTablePageState extends State<ScheduleTablePage> {
+class _MainScreenState extends State<MainScreen> {
+  int _currentIndex = 0;
   final ScheduleData _scheduleData = ScheduleData();
   bool _isLoading = true;
-  final ScrollController _horizontalController = ScrollController();
-  final ScrollController _verticalController = ScrollController();
-  late DateTime _startDate;
+  
+  // 案件リスト（可変）
+  List<Project> _projects = [
+    const Project(id: 'p1', name: '案件A'),
+    const Project(id: 'p2', name: '案件B'),
+    const Project(id: 'p3', name: '案件C'),
+    const Project(id: 'p4', name: 'Other'),
+  ];
 
   @override
   void initState() {
     super.initState();
-    _startDate = DateTime.now().subtract(const Duration(days: 5)); // 5日前から表示開始
     _loadData();
   }
 
   Future<void> _loadData() async {
     final prefs = await SharedPreferences.getInstance();
+    
+    // プロジェクト順序のロード（必要なら実装するが今回は省略、デフォルトのリセットのみ）
+    // final savedProjects = ...
+    
     final jsonStr = prefs.getString('schedule_data');
     if (jsonStr != null) {
       setState(() {
@@ -178,12 +218,107 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
     await prefs.setString('schedule_data', _scheduleData.toJson());
   }
 
+  void _onReorderProjects(int oldIndex, int newIndex) {
+    setState(() {
+      if (oldIndex < newIndex) {
+        newIndex -= 1;
+      }
+      final Project item = _projects.removeAt(oldIndex);
+      _projects.insert(newIndex, item);
+    });
+    // 必要ならここでプロジェクト順序も保存する
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
+    final pages = [
+      ScheduleTablePage(
+        scheduleData: _scheduleData, 
+        projects: _projects,
+        onSaveData: _saveData,
+        onReorderProjects: _onReorderProjects,
+      ),
+      BusyDaysPage(
+        scheduleData: _scheduleData,
+        projects: _projects,
+      ),
+    ];
+
+    return Scaffold(
+      body: pages[_currentIndex],
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _currentIndex,
+        onTap: (index) {
+          setState(() {
+            _currentIndex = index;
+          });
+        },
+        items: const [
+          BottomNavigationBarItem(icon: Icon(Icons.calendar_view_month), label: 'スケジュール'),
+          BottomNavigationBarItem(icon: Icon(Icons.warning), label: '混雑状況'),
+        ],
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// Pages
+// ----------------------------------------------------------------------
+
+class ScheduleTablePage extends StatefulWidget {
+  final ScheduleData scheduleData;
+  final List<Project> projects;
+  final VoidCallback onSaveData;
+  final Function(int, int) onReorderProjects;
+
+  const ScheduleTablePage({
+    super.key, 
+    required this.scheduleData, 
+    required this.projects,
+    required this.onSaveData,
+    required this.onReorderProjects,
+  });
+
+  @override
+  State<ScheduleTablePage> createState() => _ScheduleTablePageState();
+}
+
+class _ScheduleTablePageState extends State<ScheduleTablePage> {
+  final ScrollController _horizontalController = ScrollController();
+  final ScrollController _verticalController = ScrollController();
+  late DateTime _startDate;
+  
+  // ヘッダー用コントローラー（Bodyの横スクロールと同期させるため）
+  final ScrollController _headerScrollController = ScrollController();
+
+  @override
+  void initState() {
+    super.initState();
+    _startDate = DateTime.now().subtract(const Duration(days: 5)); 
+    
+    // 同期処理
+    _horizontalController.addListener(() {
+      if (_headerScrollController.hasClients) {
+        _headerScrollController.jumpTo(_horizontalController.offset);
+      }
+    });
+  }
+  
+  @override
+  void dispose() {
+    _horizontalController.dispose();
+    _verticalController.dispose();
+    _headerScrollController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('案件スケジュール'),
@@ -191,7 +326,7 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
           IconButton(
             icon: const Icon(Icons.today),
             onPressed: () {
-              // 今日へジャンプなどの機能用（今回は未実装）
+              // TODO: 今日へジャンプ
             },
           )
         ],
@@ -201,127 +336,120 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
           // ヘッダー部分
           Row(
             children: [
-              // 案件ヘッダーの左側（日付列の上）
+              // 日付ヘッダー（左上スペース）
               const SizedBox(
                 width: 80,
                 height: 50,
-                child: Center(child: Text('日付')), // せっかくなのでラベルを表示
+                child: Center(child: Text('日付', style: TextStyle(fontWeight: FontWeight.bold))),
               ),
-              // 案件リストヘッダー（横スクロール連動）
+              // 案件リストヘッダー（横スクロール連動、並び替え可能）
               Expanded(
-                child: SingleChildScrollView(
-                  controller: _horizontalController,
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: kProjects.map((p) => Container(
-                      width: 120,
-                      height: 50,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        border: Border(
-                          left: BorderSide(color: Colors.grey.shade300),
-                          bottom: BorderSide(color: Colors.grey.shade300),
-                        ),
-                        color: Colors.grey.shade100,
-                      ),
-                      child: Text(
-                        p.name,
-                        style: const TextStyle(fontWeight: FontWeight.bold),
-                        textAlign: TextAlign.center,
-                      ),
-                    )).toList(),
-                  ),
+                child: SizedBox(
+                   height: 50,
+                   // boxConstraintsやwidthを指定しなくても、Expandedの中ならReorderableListViewは利用可能な幅を使う。
+                   // ただしHorizontalの場合、高さは制約が必要。
+                   child: ReorderableListView.builder(
+                     scrollDirection: Axis.horizontal,
+                     scrollController: _headerScrollController, 
+                     onReorder: widget.onReorderProjects,
+                     buildDefaultDragHandles: false, // デフォルトのハンドルを無効化
+                     itemCount: widget.projects.length,
+                     itemBuilder: (context, index) {
+                        final p = widget.projects[index];
+                        return Container(
+                           key: ValueKey(p.id),
+                           width: 120,
+                           decoration: BoxDecoration(
+                             border: Border(
+                               left: BorderSide(color: Colors.grey.shade300),
+                               bottom: BorderSide(color: Colors.grey.shade300),
+                             ),
+                             color: Colors.grey.shade100,
+                           ),
+                           child: Row(
+                             children: [
+                               Expanded(
+                                 child: Text(
+                                   p.name,
+                                   style: const TextStyle(fontWeight: FontWeight.bold),
+                                   textAlign: TextAlign.center,
+                                 ),
+                               ),
+                               ReorderableDragStartListener(
+                                 index: index,
+                                 child: const Padding(
+                                   padding: EdgeInsets.only(right: 8.0, left: 4.0),
+                                   child: Icon(Icons.drag_handle, color: Colors.grey),
+                                 ),
+                               ),
+                             ],
+                           ),
+                        );
+                     },
+                   ),
                 ),
               ),
             ],
           ),
+          
           // ボディ部分
           Expanded(
             child: SingleChildScrollView(
               controller: _verticalController,
               scrollDirection: Axis.vertical,
-              child: SingleChildScrollView(
-                // ヘッダーと同じコントローラーを使って同期させる（簡易的）
-                // 注: 完全な同期にはLinkedScrollControllerなどが必要だが、
-                // Flutterの標準SingleChildScrollViewだと片方操作時に同期しない場合がある。
-                // 今回は簡易実装としてNotificationListenerを使うか、
-                // 単純にヘッダーをボディと切り離して実装する。
-                // ここでは簡易的に、ボディ側の横スクロールをヘッダーに反映させる。
-                controller: ScrollController(), // ダミー。実際はNotificationListenerで連動させるのが良いが複雑になるため、
-                // 今回はヘッダーを固定し、ボディ全体を横スクロールさせる構成にするか、または
-                // 同期スクロールライブラリを使わずシンプルに実装する。
-                // -> 一杯になるので、画面構成を見直します。
-                // 
-                // 修正案: Columnの中にRow(日付列, Expanded(SingleChildScrollView(横方向)))を入れる。
-                // これだと縦スクロール時にヘッダーが消える。
-                // 両方向スクロールテーブルはFlutterでは少し面倒。
-                // 
-                // 今回は「縦軸日付」「横軸案件」なので、
-                // [Header Row]
-                // [ListView (Vertical)]
-                //    -> Row [Date Cell] [ListView (Horizontal) ??? No]
-                // 
-                // 簡易実装として:
-                // 上部に固定ヘッダー（横スクロール可能）
-                // 下部にリスト（縦スクロール可能、各行はヘッダーと同じ量だけ横スクロールしている必要がある）
-                // 
-                // 簡略化のため、linked_scroll_controller_plus などのパッケージは使わず、
-                // NotificationListener で手動同期します。
-                
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // 日付列（固定）
-                    SizedBox(
-                      width: 80,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  // 日付列（固定）
+                  SizedBox(
+                    width: 80,
+                    child: Column(
+                      children: List.generate(100, (index) {
+                        final date = _startDate.add(Duration(days: index));
+                        return Container(
+                          height: 120, 
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            border: Border(
+                              bottom: BorderSide(color: Colors.grey.shade300),
+                              right: BorderSide(color: Colors.grey.shade300),
+                            ),
+                            color: Colors.white,
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(DateFormat('M/d').format(date)),
+                              Text(DateFormat('(E)', 'ja_JP').format(date),
+                                  style: TextStyle(
+                                      color: date.weekday == 6 ? Colors.blue :
+                                             date.weekday == 7 ? Colors.red : Colors.grey
+                                  )
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+                  // データエリア（横スクロール）
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      controller: _horizontalController,
                       child: Column(
                         children: List.generate(100, (index) {
                           final date = _startDate.add(Duration(days: index));
-                          return Container(
-                            height: 120, // セルの高さ
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(
-                              border: Border(
-                                bottom: BorderSide(color: Colors.grey.shade300),
-                                right: BorderSide(color: Colors.grey.shade300),
-                              ),
-                              color: Colors.white,
-                            ),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(DateFormat('M/d').format(date)),
-                                Text(DateFormat('(E)', 'ja_JP').format(date),
-                                    style: TextStyle(
-                                        color: date.weekday == 6 ? Colors.blue :
-                                               date.weekday == 7 ? Colors.red : Colors.grey
-                                    )
-                                ),
-                              ],
-                            ),
+                          return Row(
+                            children: widget.projects.map((project) {
+                              return _buildCell(context, date, project);
+                            }).toList(),
                           );
                         }),
                       ),
                     ),
-                    // データエリア（縦横スクロール）
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        controller: _horizontalController, // ヘッダーと連動させたい
-                        child: Column(
-                          children: List.generate(100, (index) {
-                            final date = _startDate.add(Duration(days: index));
-                            return Row(
-                              children: kProjects.map((project) {
-                                return _buildCell(date, project);
-                              }).toList(),
-                            );
-                          }),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -329,61 +457,10 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
       ),
     );
   }
-  
-  // ヘッダーのスクロール同期のためのリスナー
-  // 今回の構造では、AppBar下のヘッダー行と、Body右側のデータエリアの横スクロールを同期させる必要がある。
-  // しかしStatefulWidget内でControllerを共有しても、RenderObjectが異なるため単純にはいかないことが多い。
-  // ここではシンプルに、Bodyのデータエリアを表示し、日付列をFixedにするアプローチ（上記のRow構造）をとった。
-  // ヘッダー行も「データエリアと同じ横スクロール」をする必要がある。
-  // 
-  // 修正:
-  // Bodyを Column( Header(sync with data), Expanded( Row( DateCol, Expanded( DataArea(sync with header) ) ) ) )
-  // これはDataAreaが縦スクロールするときDateColも縦スクロールする必要があり、複雑。
-  //
-  // 一番簡単なレイアウト:
-  // 画面全体を上下左右スクロール可能にする (InteractiveViewer または SingleChildScrollView x 2)
-  // そして左端と上端を「Sticky」にするアプローチ。
-  //
-  // ここではコードをシンプルに保つため、
-  // 「ヘッダー行」もスクロール可能なコンテンツの一部として組み込み、
-  // スクロール同期は一旦諦めて「全体をスクロール」するか、
-  // あるいは「上部ヘッダー」だけ `_horizontalController` を共有して同期を試みる。
-  
-  // 再修正: _horizontalController を ヘッダーとデータエリアの両方にセットする。
-  // Flutterでは1つのScrollControllerを複数のScrollableにアタッチできるが、オフセットは共有されない（通常エラーになるか独立して動く）。
-  // LinkedScrollControllerGroupを使うのが定石だがパッケージ追加していない。
-  // 
-  // なので今回は「ヘッダー」をデータエリアの最初の行として描画してしまう、あるいは
-  // 割り切って同期なしにするか。
-  // 
-  // いや、ユーザー体験としてヘッダーが消えるのは不便なので、
-  // ここでは「データエリアの横スクロール」に合わせて「ヘッダー」の位置を変える listener を実装する。
-  // _horizontalController をデータエリアにセットし、その変更を検知してヘッダー側のControllerを動かす。
-  
-  // コードが長くなるので、シンプルな実装にします：
-  // 「全体が縦スクロール」し、その中に「横スクロール可能な行」があるのではなく、
-  // 「全体が大きなテーブル」として描画する。
-  // 
-  // 今回の実装:
-  // `SingleChildScrollView(vertical)` の中に
-  //   `Row` [ `Column(Dates)`, `SingleChildScrollView(horizontal, child: Column(Rows))` ]
-  // これだとDate列とData列の縦スクロールが連動しない。
-  // 
-  // 正解: `SingleChildScrollView(vertical)` の child に `Row` [ `DateColumn`, `DataGrid` ] を置く。
-  // DataGrid は `SingleChildScrollView(horizontal)` でラップする。
-  // これだと、DataGridを横スクロールしたとき、DateColumnはそのまま。
-  // しかしDataGridとDateColumnを一緒に縦スクロールしたいので、それらを包む親がVertical Scrollを持つ。
-  // これでOK。
-  // 問題は「ヘッダー（案件名）」をどうするか。
-  // ヘッダーも一緒に縦スクロールして消えてしまうのがデフォルト。
-  // 固定ヘッダーにするには、Vertical Scrollの外に置く必要がある。
-  // そうすると、DataGridの横スクロールとヘッダーの横スクロールを同期させなければならない。
-  // 
-  // ここでは **LinkedScrollControllerなしでの同期** を実装してみます。
-  // _horizontalController (for DataGrid) -> listener -> _headerController.jumpTo(...)
 
-  Widget _buildCell(DateTime date, Project project) {
-    final items = _scheduleData.getItems(date, project.id);
+  Widget _buildCell(BuildContext context, DateTime date, Project project) {
+    final items = widget.scheduleData.getItems(date, project.id);
+    final int emptySlots = 3 - items.length;
     
     return Container(
       width: 120,
@@ -403,26 +480,26 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
               project: project,
               items: items,
               onSave: (content) {
-                 final success = _scheduleData.additem(date, project.id, content);
+                 final success = widget.scheduleData.additem(date, project.id, content);
                  if (success) {
-                   _saveData();
+                   widget.onSaveData();
                    setState(() {});
-                   Navigator.pop(ctx);
                  } else {
                    ScaffoldMessenger.of(context).showSnackBar(
                      const SnackBar(content: Text('登録できるのは3件までです')),
                    );
                  }
+                 Navigator.pop(ctx);
               },
               onUpdate: (id, content) {
-                _scheduleData.updateItem(date, project.id, id, content);
-                _saveData();
+                widget.scheduleData.updateItem(date, project.id, id, content);
+                widget.onSaveData();
                 setState(() {});
                 Navigator.pop(ctx);
               },
               onDelete: (id) {
-                _scheduleData.deleteItem(date, project.id, id);
-                _saveData();
+                widget.scheduleData.deleteItem(date, project.id, id);
+                widget.onSaveData();
                 setState(() {});
                 Navigator.pop(ctx);
               },
@@ -432,40 +509,111 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (items.isEmpty)
-              const Expanded(
-                child: Center(
-                  child: Icon(Icons.add, color: Colors.black12),
+            ...items.map((item) => Expanded(
+              flex: 1,
+              child: Container(
+                width: double.infinity,
+                margin: const EdgeInsets.all(1),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.blue.shade50,
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: Colors.blue.shade100),
                 ),
-              )
-            else
-              ...items.map((item) => Expanded(
-                child: Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.all(1),
-                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: Colors.blue.shade50,
-                    borderRadius: BorderRadius.circular(4),
-                    border: Border.all(color: Colors.blue.shade100),
-                  ),
-                  child: Text(
-                    item.content,
-                    style: const TextStyle(fontSize: 10),
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 2,
-                  ),
+                child: Text(
+                  item.content,
+                  style: const TextStyle(fontSize: 10),
+                  overflow: TextOverflow.ellipsis,
+                  maxLines: 2,
                 ),
-              )),
-             // 3件未満なら空きスペース埋める
-             if (items.length < 3)
-               Expanded(flex: 3 - items.length, child: Container())
+              ),
+            )),
+            // 空きスペースに+アイコンを中央表示
+             if (emptySlots > 0)
+               Expanded(
+                 flex: emptySlots, 
+                 child: const Center(
+                   child: Icon(Icons.add, color: Colors.black12),
+                 ),
+               )
           ],
         ),
       ),
     );
   }
 }
+
+
+
+
+class BusyDaysPage extends StatelessWidget {
+  final ScheduleData scheduleData;
+  final List<Project> projects;
+
+  const BusyDaysPage({
+    super.key, 
+    required this.scheduleData,
+    required this.projects,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    // 今日以降で3件以上の予定がある日を抽出
+    final today = DateTime.now();
+    // 時間情報をクリアして比較用にする
+    final normalize = (DateTime d) => DateTime(d.year, d.month, d.day);
+    final start = normalize(today);
+    
+    final List<DateTime> busyDays = scheduleData.getBusyDates(start, 3);
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('混雑状況 (今日以降)'),
+      ),
+      body: busyDays.isEmpty
+        ? const Center(child: Text('混雑している日はありません'))
+        : ListView.builder(
+            itemCount: busyDays.length,
+            itemBuilder: (context, index) {
+              final date = busyDays[index];
+              final allItems = scheduleData.getAllItemsForDay(date);
+              final count = scheduleData.getItemsCountForDay(date);
+              
+              return Card(
+                margin: const EdgeInsets.all(8),
+                child: Padding(
+                  padding: const EdgeInsets.all(16.0),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                       Text(
+                         '${DateFormat('yyyy/MM/dd (E)', 'ja_JP').format(date)} - 合計 ${count}件',
+                         style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                       ),
+                       const Divider(),
+                       ...projects.where((p) => allItems.containsKey(p.id) && allItems[p.id]!.isNotEmpty).map((p) {
+                         final pItems = allItems[p.id]!;
+                         return Padding(
+                           padding: const EdgeInsets.symmetric(vertical: 4),
+                           child: Column(
+                             crossAxisAlignment: CrossAxisAlignment.start,
+                             children: [
+                               Text(p.name, style: TextStyle(color: Colors.grey.shade700, fontWeight: FontWeight.bold)),
+                               ...pItems.map((item) => Text('・ ${item.content}')),
+                             ],
+                           ),
+                         );
+                       }),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+    );
+  }
+}
+
 
 class ScheduleDialog extends StatefulWidget {
   final DateTime date;
@@ -491,11 +639,10 @@ class ScheduleDialog extends StatefulWidget {
 
 class _ScheduleDialogState extends State<ScheduleDialog> {
   final TextEditingController _textController = TextEditingController();
-  ScheduleItem? _editingItem; // 編集中のアイテム
+  ScheduleItem? _editingItem; 
 
   @override
   Widget build(BuildContext context) {
-    // 編集モードかどうか
     final isEditing = _editingItem != null;
 
     return AlertDialog(
@@ -504,7 +651,6 @@ class _ScheduleDialogState extends State<ScheduleDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // 既存リスト表示
             if (!isEditing && widget.items.isNotEmpty) ...[
               const Text('登録済み予定:', style: TextStyle(fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
@@ -537,7 +683,6 @@ class _ScheduleDialogState extends State<ScheduleDialog> {
               ]
             ],
             
-            // 入力フォーム
             if (isEditing || widget.items.length < 3)
               TextField(
                 controller: _textController,
@@ -560,7 +705,6 @@ class _ScheduleDialogState extends State<ScheduleDialog> {
         TextButton(
           onPressed: () {
             if (isEditing) {
-              // 編集キャンセル
               setState(() {
                 _editingItem = null;
                 _textController.clear();
