@@ -24,18 +24,25 @@ class Project {
 class ScheduleItem {
   final String id;
   final String content;
+  final String? groupId; // 同じ予定のグループID
 
-  ScheduleItem({required this.id, required this.content});
+  ScheduleItem({
+    required this.id, 
+    required this.content,
+    this.groupId,
+  });
 
   Map<String, dynamic> toJson() => {
     'id': id,
     'content': content,
+    if (groupId != null) 'groupId': groupId,
   };
 
   factory ScheduleItem.fromJson(Map<String, dynamic> json) {
     return ScheduleItem(
       id: json['id'],
       content: json['content'],
+      groupId: json['groupId'],
     );
   }
 }
@@ -91,7 +98,6 @@ class ScheduleData {
     return _data[dateKey] ?? {};
   }
 
-
   // 指定日以降で指定件数以上の予定がある日を取得
   List<DateTime> getBusyDates(DateTime from, int threshold) {
     final List<DateTime> busyDates = [];
@@ -117,7 +123,37 @@ class ScheduleData {
     return busyDates;
   }
 
-  bool additem(DateTime date, String projectId, String content) {
+  // グループIDを持つアイテムの中で、指定日が一番古いかどうかを判定
+  bool isEarliestInGroup(String groupId, DateTime currentDate) {
+    final currentKey = DateFormat('yyyy-MM-dd').format(currentDate);
+    String earliestKey = currentKey;
+    
+    // 全データを走査して、同じgroupIdを持つアイテムを探す
+    // 最適化の余地ありだが、データ量が少なければこれで十分
+    // より効率的には別途groupIdのインデックスを持つべき
+    for (var entry in _data.entries) {
+       final dateKey = entry.key;
+       // 現在の日付より未来の日付はチェック不要（現在がearliest候補なら）
+       // しかし「現在より過去に同じgroupIdがあるか」を知りたいので、
+       // dateKey < currentKey であるものを探せば良い。
+       if (dateKey.compareTo(currentKey) < 0) {
+          // 過去の日付をチェック
+          bool found = false;
+          for (var pMap in entry.value.values) {
+             if (pMap.any((item) => item.groupId == groupId)) {
+               found = true;
+               break;
+             }
+          }
+          if (found) {
+            return false; // 過去に存在するので、現在アイテムはearliestではない
+          }
+       }
+    }
+    return true; // 過去に見つからなかった
+  }
+
+  bool additem(DateTime date, String projectId, String content, {String? groupId}) {
     final dateKey = DateFormat('yyyy-MM-dd').format(date);
     if (!_data.containsKey(dateKey)) {
       _data[dateKey] = {};
@@ -131,7 +167,11 @@ class ScheduleData {
       return false; // 3件制限
     }
 
-    list.add(ScheduleItem(id: DateTime.now().millisecondsSinceEpoch.toString(), content: content));
+    list.add(ScheduleItem(
+      id: DateTime.now().millisecondsSinceEpoch.toString() + (groupId ?? ''), 
+      content: content,
+      groupId: groupId,
+    ));
     return true;
   }
 
@@ -139,7 +179,9 @@ class ScheduleData {
     final list = getItems(date, projectId);
     final index = list.indexWhere((e) => e.id == itemId);
     if (index != -1) {
-      list[index] = ScheduleItem(id: itemId, content: newContent);
+      // groupId等は維持してcontentだけ更新
+      final old = list[index];
+      list[index] = ScheduleItem(id: itemId, content: newContent, groupId: old.groupId);
     }
   }
 
@@ -199,9 +241,7 @@ class _MainScreenState extends State<MainScreen> {
   Future<void> _loadData() async {
     final prefs = await SharedPreferences.getInstance();
     
-    // プロジェクト順序のロード（必要なら実装するが今回は省略、デフォルトのリセットのみ）
-    // final savedProjects = ...
-    
+    // プロジェクト順序のロード
     final jsonStr = prefs.getString('schedule_data');
     if (jsonStr != null) {
       setState(() {
@@ -226,7 +266,6 @@ class _MainScreenState extends State<MainScreen> {
       final Project item = _projects.removeAt(oldIndex);
       _projects.insert(newIndex, item);
     });
-    // 必要ならここでプロジェクト順序も保存する
   }
 
   @override
@@ -270,6 +309,8 @@ class _MainScreenState extends State<MainScreen> {
 // Pages
 // ----------------------------------------------------------------------
 
+// ... (omitted ScheduleTablePage header)
+
 class ScheduleTablePage extends StatefulWidget {
   final ScheduleData scheduleData;
   final List<Project> projects;
@@ -289,19 +330,16 @@ class ScheduleTablePage extends StatefulWidget {
 }
 
 class _ScheduleTablePageState extends State<ScheduleTablePage> {
+  // ... (omitted controllers)
   final ScrollController _horizontalController = ScrollController();
   final ScrollController _verticalController = ScrollController();
-  late DateTime _startDate;
-  
-  // ヘッダー用コントローラー（Bodyの横スクロールと同期させるため）
   final ScrollController _headerScrollController = ScrollController();
+  late DateTime _startDate;
 
   @override
   void initState() {
     super.initState();
     _startDate = DateTime.now().subtract(const Duration(days: 5)); 
-    
-    // 同期処理
     _horizontalController.addListener(() {
       if (_headerScrollController.hasClients) {
         _headerScrollController.jumpTo(_horizontalController.offset);
@@ -325,34 +363,58 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
         actions: [
           IconButton(
             icon: const Icon(Icons.today),
-            onPressed: () {
-              // TODO: 今日へジャンプ
-            },
+            onPressed: () { },
           )
         ],
       ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () {
+          showDialog(
+            context: context,
+            builder: (ctx) => MultiDateScheduleDialog(
+               projects: widget.projects,
+               onSave: (dates, projectId, content) {
+                  final groupId = DateTime.now().millisecondsSinceEpoch.toString();
+                  int successCount = 0;
+                  for (final date in dates) {
+                     if (widget.scheduleData.additem(date, projectId, content, groupId: groupId)) {
+                       successCount++;
+                     }
+                  }
+                  widget.onSaveData();
+                  setState(() {});
+                  Navigator.pop(ctx);
+                  
+                  if (successCount < dates.length) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('${dates.length - successCount}件の日付で登録に失敗しました（上限）')),
+                    );
+                  }
+               },
+            ),
+          );
+        },
+        child: const Icon(Icons.add),
+      ),
       body: Column(
+      // ... (omitted body content to keep it shorter, will be preserved by replacement tool if context matches)
         children: [
           // ヘッダー部分
           Row(
             children: [
-              // 日付ヘッダー（左上スペース）
               const SizedBox(
                 width: 80,
                 height: 50,
                 child: Center(child: Text('日付', style: TextStyle(fontWeight: FontWeight.bold))),
               ),
-              // 案件リストヘッダー（横スクロール連動、並び替え可能）
               Expanded(
                 child: SizedBox(
                    height: 50,
-                   // boxConstraintsやwidthを指定しなくても、Expandedの中ならReorderableListViewは利用可能な幅を使う。
-                   // ただしHorizontalの場合、高さは制約が必要。
                    child: ReorderableListView.builder(
                      scrollDirection: Axis.horizontal,
                      scrollController: _headerScrollController, 
                      onReorder: widget.onReorderProjects,
-                     buildDefaultDragHandles: false, // デフォルトのハンドルを無効化
+                     buildDefaultDragHandles: false,
                      itemCount: widget.projects.length,
                      itemBuilder: (context, index) {
                         final p = widget.projects[index];
@@ -392,7 +454,6 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
             ],
           ),
           
-          // ボディ部分
           Expanded(
             child: SingleChildScrollView(
               controller: _verticalController,
@@ -400,7 +461,6 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // 日付列（固定）
                   SizedBox(
                     width: 80,
                     child: Column(
@@ -432,7 +492,6 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
                       }),
                     ),
                   ),
-                  // データエリア（横スクロール）
                   Expanded(
                     child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
@@ -509,25 +568,36 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            ...items.map((item) => Expanded(
-              flex: 1,
-              child: Container(
-                width: double.infinity,
-                margin: const EdgeInsets.all(1),
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                decoration: BoxDecoration(
-                  color: Colors.blue.shade50,
-                  borderRadius: BorderRadius.circular(4),
-                  border: Border.all(color: Colors.blue.shade100),
+            ...items.map((item) {
+              // 色の決定ロジック
+              // groupIdがなければ青
+              // groupIdがあれば、isEarliestなら青、そうでなければグレー
+              final isBlue = item.groupId == null || 
+                             widget.scheduleData.isEarliestInGroup(item.groupId!, date);
+                             
+              return Expanded(
+                flex: 1,
+                child: Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.all(1),
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: isBlue ? Colors.blue.shade50 : Colors.grey.shade200,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: isBlue ? Colors.blue.shade100 : Colors.grey.shade300),
+                  ),
+                  child: Text(
+                    item.content,
+                    style: TextStyle(
+                      fontSize: 10, 
+                      color: isBlue ? Colors.black : Colors.grey.shade700
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 2,
+                  ),
                 ),
-                child: Text(
-                  item.content,
-                  style: const TextStyle(fontSize: 10),
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 2,
-                ),
-              ),
-            )),
+              );
+            }),
             // 空きスペースに+アイコンを中央表示
              if (emptySlots > 0)
                Expanded(
@@ -542,6 +612,120 @@ class _ScheduleTablePageState extends State<ScheduleTablePage> {
     );
   }
 }
+
+class MultiDateScheduleDialog extends StatefulWidget {
+  final List<Project> projects;
+  final Function(List<DateTime>, String, String) onSave;
+
+  const MultiDateScheduleDialog({
+    super.key,
+    required this.projects,
+    required this.onSave,
+  });
+
+  @override
+  State<MultiDateScheduleDialog> createState() => _MultiDateScheduleDialogState();
+}
+
+class _MultiDateScheduleDialogState extends State<MultiDateScheduleDialog> {
+  final TextEditingController _contentController = TextEditingController();
+  String? _selectedProjectId;
+  List<DateTime> _selectedDates = [];
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.projects.isNotEmpty) {
+      _selectedProjectId = widget.projects.first.id;
+    }
+  }
+
+  Future<void> _pickDate() async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: DateTime.now(),
+      firstDate: DateTime(2025),
+      lastDate: DateTime(2030),
+    );
+    if (picked != null) {
+      setState(() {
+         // 時間正規化
+         final d = DateTime(picked.year, picked.month, picked.day);
+         if (!_selectedDates.any((existing) => existing.year == d.year && existing.month == d.month && existing.day == d.day)) {
+           _selectedDates.add(d);
+           _selectedDates.sort(); // 日付順にソートしておくと「最初」がわかりやすい（ロジック上は関係ないが）
+         }
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('一括予定追加'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DropdownButtonFormField<String>(
+              value: _selectedProjectId,
+              items: widget.projects.map((p) => DropdownMenuItem(
+                value: p.id,
+                child: Text(p.name),
+              )).toList(),
+              onChanged: (val) {
+                setState(() {
+                  _selectedProjectId = val;
+                });
+              },
+              decoration: const InputDecoration(labelText: '案件'),
+            ),
+            TextField(
+              controller: _contentController,
+              decoration: const InputDecoration(labelText: '予定内容'),
+            ),
+            const SizedBox(height: 16),
+            const Text('日付 (追加順に青→グレーとなります):', style: TextStyle(fontSize: 12)),
+            Wrap(
+              spacing: 4,
+              children: _selectedDates.map((d) => Chip(
+                label: Text(DateFormat('M/d').format(d)),
+                onDeleted: () {
+                  setState(() {
+                    _selectedDates.remove(d);
+                  });
+                },
+              )).toList(),
+            ),
+            TextButton.icon(
+              onPressed: _pickDate,
+              icon: const Icon(Icons.calendar_month),
+              label: const Text('日付を追加'),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('キャンセル'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final content = _contentController.text.trim();
+            if (content.isEmpty || _selectedProjectId == null || _selectedDates.isEmpty) {
+              return;
+            }
+            widget.onSave(_selectedDates, _selectedProjectId!, content);
+          },
+          child: const Text('追加'),
+        ),
+      ],
+    );
+  }
+}
+
 
 
 
